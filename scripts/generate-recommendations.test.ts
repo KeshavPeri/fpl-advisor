@@ -7,8 +7,9 @@
 // asks the data-coverage check about.
 
 import { describe, expect, it, vi } from 'vitest'
-import { deriveTransferSummary } from '../src/lib/recommendation/index.ts'
+import { computePlanScore, deriveLineup, deriveTransferSummary, findCaptain, findViceCaptain } from '../src/lib/recommendation/index.ts'
 import {
+  applyCrowdCaptainToSolutions,
   buildCoverageRefs,
   deriveCurrentGameweekId,
   filterPicksToRun,
@@ -219,5 +220,90 @@ describe('writeRecommendationsWithStaleCleanup', () => {
       deleteStalePlans: async () => {},
     })
     expect(stalePlanIndices).toEqual([])
+  })
+})
+
+describe('applyCrowdCaptainToSolutions (ticket #296)', () => {
+  // One solution over two gameweeks (10 = current, 11 = next). Player 1 is the
+  // solver's captain (8.0), 2 the vice, 3 the crowd captain (7.4); 12 benched.
+  function row(gw: number, id: number, opts: Partial<{ lineup: boolean; captain: boolean; vice: boolean; xp: number }> = {}) {
+    return {
+      solution_index: 0,
+      gameweek_id: gw,
+      player_id: id,
+      player_code: 1000 + id,
+      is_lineup: opts.lineup ?? true,
+      bench_order: opts.lineup === false ? 1 : null,
+      is_captain: opts.captain ?? false,
+      is_vice_captain: opts.vice ?? false,
+      is_transfer_in: false,
+      is_transfer_out: false,
+      expected_points: opts.xp ?? 4,
+      run_id: 1,
+    }
+  }
+  function solution() {
+    const rows = []
+    for (const gw of [10, 11]) {
+      rows.push(row(gw, 1, { captain: true, xp: 8.0 }), row(gw, 2, { vice: true, xp: 6.0 }), row(gw, 3, { xp: 7.4 }))
+      for (let id = 4; id <= 11; id++) rows.push(row(gw, id))
+      rows.push(row(gw, 12, { lineup: false, xp: 2 }))
+    }
+    return rows
+  }
+  const toScore = (picks: ReturnType<typeof solution>) =>
+    computePlanScore(picks.map((p) => ({ isLineup: p.is_lineup, isCaptain: p.is_captain, expectedPoints: p.expected_points })))
+
+  it('moves the armband to the crowd captain for the current gameweek only, and the plan score counts the new captain double', () => {
+    const before = solution()
+    const result = applyCrowdCaptainToSolutions({
+      picksBySolution: new Map([[0, before]]),
+      currentGw: 10,
+      crowdCaptainId: 3,
+      crowdCaptainProjectedMinutes: 85,
+    })
+    const after = result.picksBySolution.get(0)!
+
+    expect(result.swaps).toEqual([
+      { gameweekId: 10, solutionIndex: 0, oldCaptainId: 1, newCaptainId: 3, oldCaptainProjection: 8.0, newCaptainProjection: 7.4 },
+    ])
+
+    // The same derivation the script runs for recommendations.captain_* / vice_captain_*.
+    const { startingXI } = deriveLineup(
+      after
+        .filter((p) => p.gameweek_id === 10)
+        .map((p) => ({
+          playerId: p.player_id,
+          playerCode: p.player_code,
+          isLineup: p.is_lineup,
+          benchOrder: p.bench_order,
+          isCaptain: p.is_captain,
+          isViceCaptain: p.is_vice_captain,
+        })),
+    )
+    expect(findCaptain(startingXI)).toMatchObject({ playerId: 3, playerCode: 1003 })
+    expect(findViceCaptain(startingXI)).toMatchObject({ playerId: 1, playerCode: 1001 })
+
+    // Gameweek 11 is untouched.
+    expect(after.filter((p) => p.gameweek_id === 11 && p.is_captain).map((p) => p.player_id)).toEqual([1])
+
+    // Score: 7.4 is now doubled instead of 8.0 for gameweek 10 → 0.6 lower.
+    expect(toScore(after)).toBeCloseTo(toScore(before) - 0.6, 9)
+
+    // Input rows were not mutated.
+    expect(before.filter((p) => p.gameweek_id === 10 && p.is_captain).map((p) => p.player_id)).toEqual([1])
+  })
+
+  it('changes nothing when there is no crowd captain', () => {
+    const before = solution()
+    const result = applyCrowdCaptainToSolutions({
+      picksBySolution: new Map([[0, before]]),
+      currentGw: 10,
+      crowdCaptainId: null,
+      crowdCaptainProjectedMinutes: null,
+    })
+    expect(result.swaps).toEqual([])
+    expect(result.skipReasons).toEqual({ 0: 'no-crowd-captain' })
+    expect(result.picksBySolution.get(0)).toEqual(before)
   })
 })
