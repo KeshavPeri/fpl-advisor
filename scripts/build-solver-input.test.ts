@@ -13,6 +13,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  availableChipsForGameweek,
   BuildInputError,
   DECAY_BASE,
   EV_PER_PRICE_CUTOFF,
@@ -627,5 +628,53 @@ describe('failNoSquad', () => {
       else process.env.GITHUB_OUTPUT = previousGithubOutput
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+// ============================================================================
+// Ticket #292 — chips already used this set are never offered to the solver.
+// ============================================================================
+describe('availableChipsForGameweek', () => {
+  const allFirstSet = [
+    { name: 'bboost', event: 1 },
+    { name: '3xc', event: 3 },
+    { name: 'wildcard', event: 6 },
+    { name: 'freehit', event: 12 },
+  ]
+
+  it('has none left in gameweek 15 once all four first-set chips are used', () => {
+    expect([...availableChipsForGameweek(allFirstSet, 15)]).toEqual([])
+  })
+
+  it('has all four again from gameweek 20, the second set', () => {
+    expect([...availableChipsForGameweek(allFirstSet, 20)].sort()).toEqual(['3xc', 'bboost', 'freehit', 'wildcard'])
+  })
+
+  it('a second-set chip only blocks the second set', () => {
+    const used = [...allFirstSet, { name: 'wildcard', event: 22 }]
+    expect(availableChipsForGameweek(used, 25).has('wildcard')).toBe(false)
+    expect(availableChipsForGameweek(used, 25).has('freehit')).toBe(true)
+  })
+
+  it('treats missing or malformed data as nothing used', () => {
+    expect(availableChipsForGameweek(null, 10).size).toBe(4)
+    expect(availableChipsForGameweek([{ name: 'bboost' }, 'x', null], 10).size).toBe(4)
+  })
+})
+
+describe('buildSolverConfig chip_limits with availableChips (ticket #292)', () => {
+  it('offers only the chips still available to the chip probe', () => {
+    const config = buildSolverConfig({ horizon: 3, datasource: 'fpladvisor', chipProbe: true, availableChips: new Set(['3xc'] as const) })
+    expect(config.chip_limits).toEqual({ bb: 0, wc: 0, fh: 0, tc: 1 })
+  })
+
+  it('keeps the pre-#292 behaviour when availableChips is omitted', () => {
+    const config = buildSolverConfig({ horizon: 3, datasource: 'fpladvisor', chipProbe: true })
+    expect(config.chip_limits).toEqual({ bb: 1, wc: 0, fh: 0, tc: 1 })
+  })
+
+  it('never enables a chip without the probe, whatever is available', () => {
+    const config = buildSolverConfig({ horizon: 3, datasource: 'fpladvisor', availableChips: new Set(['bboost', '3xc'] as const) })
+    expect(config.chip_limits).toEqual({ bb: 0, wc: 0, fh: 0, tc: 0 })
   })
 })

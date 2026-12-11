@@ -500,6 +500,33 @@ function deriveExpiryWarning(firstSet: FirstChipSetView): ChipExpiryWarning {
   return { band, gameweeksRemaining, chipsAtRisk }
 }
 
+/** Ticket #292. The solver's two-letter chip codes -> FPL's own chip identifiers. */
+export const SOLVER_CODE_TO_CHIP_ID: Readonly<Record<string, KnownChipId>> = {
+  WC: 'wildcard',
+  FH: 'freehit',
+  BB: 'bboost',
+  TC: '3xc',
+}
+
+/**
+ * Ticket #292. Keeps only the chip-advisory solutions whose every chip is
+ * still available in the active set. A solution with any unavailable (or
+ * unrecognised) chip is removed entirely — its delta is one figure for the
+ * whole plan, so keeping the other chip would show a number that was never
+ * measured for it alone.
+ */
+export function filterAdvisoriesToAvailableChips(
+  rows: readonly ChipAdvisoryRow[],
+  available: ReadonlySet<KnownChipId>,
+): ChipAdvisoryRow[] {
+  const blockedSolutions = new Set<number>()
+  for (const row of rows) {
+    const id = SOLVER_CODE_TO_CHIP_ID[row.chipCode]
+    if (id === undefined || !available.has(id)) blockedSolutions.add(row.solutionIndex)
+  }
+  return rows.filter((row) => !blockedSolutions.has(row.solutionIndex))
+}
+
 export function deriveChipState(data: ChipSourceData, nowMs: number): DerivedChipState {
   const usedChips: UsedChipView[] = data.chipsUsed.map((entry) => {
     const name = entry.name
@@ -596,9 +623,20 @@ export function deriveChipState(data: ChipSourceData, nowMs: number): DerivedChi
     isAvailable: expired,
   }
 
-  const chipAdvisories = deriveChipAdvisories(data.chipAdvisories)
+  // Ticket #292: never advise a chip that can't be played. The solver is
+  // told nothing about which chips were already used, so until this filter
+  // the screen kept suggesting all four first-set chips after every one of
+  // them had been played. A chip-advisory solution is dropped WHOLE if any
+  // chip in it is unavailable, because its delta belongs to the pair (see
+  // deriveChipAdvisories) and can't be split.
+  const activeRemaining = new Set<KnownChipId>((expired ? secondSet.remaining : firstSet.remaining).map((c) => c.id))
+  const chipAdvisories = deriveChipAdvisories(filterAdvisoriesToAvailableChips(data.chipAdvisories, activeRemaining))
   const playersById = new Map(data.players.map((p) => [p.id, p]))
-  const squadAdvisories = deriveSquadAdvisories(data.squadAdvisories, playersById, data.existingSquadPlayerIds)
+  const squadAdvisories = deriveSquadAdvisories(
+    data.squadAdvisories.filter((row) => activeRemaining.has(SOLVER_CODE_TO_CHIP_ID[row.chipCode])),
+    playersById,
+    data.existingSquadPlayerIds,
+  )
 
   return {
     hasUsedAnyChip: usedChips.length > 0,
