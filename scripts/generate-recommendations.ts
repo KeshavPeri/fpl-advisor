@@ -118,8 +118,10 @@
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { assertRowCountMatches, fetchAllPages } from './lib/paginate.ts'
+import { readActiveModelVersionConfig } from './lib/activeModelVersion.ts'
 import {
   applyCoverageFloor,
+  applyCrowdCaptainTieBreak,
   assignContiguousPlanIndices,
   buildReasonLines,
   checkCoverage,
@@ -140,6 +142,7 @@ import {
   SCORE_TOLERANCE,
   type ConfidenceBand,
   type CoveragePlayerRef,
+  type CrowdCaptainSkipReason,
   type CoverageCheckedRole,
   type PlanDecisionKey,
 } from '../src/lib/recommendation/index.ts'
@@ -395,6 +398,150 @@ export function buildCoverageRefs(params: {
   return refs
 }
 
+/** One plan's crowd-captain swap, as recorded in job_runs.details (ticket #296). */
+export interface CrowdCaptainSwapRecord {
+  gameweekId: number
+  solutionIndex: number
+  oldCaptainId: number
+  newCaptainId: number
+  oldCaptainProjection: number
+  newCaptainProjection: number
+}
+
+/**
+ * Ticket #296: apply the crowd-captain tie-break (src/lib/recommendation/
+ * crowdCaptain.ts) to every solution's CURRENT-gameweek picks, before the
+ * plans are scored and ranked, so the plan score, the ranking, the stored
+ * captain/vice and the Telegram message all agree on the final captain.
+ * Later gameweeks in the horizon are left exactly as the solver chose them.
+ * Pure — returns a new map; the input rows are not mutated.
+ */
+export function applyCrowdCaptainToSolutions<T extends SolverPickRowLike>(params: {
+  picksBySolution: ReadonlyMap<number, readonly T[]>
+  currentGw: number
+  crowdCaptainId: number | null
+  crowdCaptainProjectedMinutes: number | null
+}): { picksBySolution: Map<number, T[]>; swaps: CrowdCaptainSwapRecord[]; skipReasons: Record<number, CrowdCaptainSkipReason> } {
+  const { currentGw, crowdCaptainId, crowdCaptainProjectedMinutes } = params
+  const out = new Map<number, T[]>()
+  const swaps: CrowdCaptainSwapRecord[] = []
+  const skipReasons: Record<number, CrowdCaptainSkipReason> = {}
+  for (const [solutionIndex, picks] of params.picksBySolution) {
+    const current = picks.filter((p) => p.gameweek_id === currentGw)
+    const result = applyCrowdCaptainTieBreak({
+      picks: current.map((p) => ({
+        playerId: p.player_id,
+        isLineup: p.is_lineup,
+        isCaptain: p.is_captain,
+        isViceCaptain: p.is_vice_captain,
+        expectedPoints: p.expected_points,
+      })),
+      crowdCaptainId,
+      crowdCaptainProjectedMinutes,
+    })
+    if (!result.swap) {
+      out.set(solutionIndex, [...picks])
+      if (result.skipReason) skipReasons[solutionIndex] = result.skipReason
+      continue
+    }
+    const flags = new Map(result.picks.map((p) => [p.playerId, p]))
+    out.set(
+      solutionIndex,
+      picks.map((p) => {
+        if (p.gameweek_id !== currentGw) return p
+        const f = flags.get(p.player_id)
+        return f ? { ...p, is_captain: f.isCaptain, is_vice_captain: f.isViceCaptain } : p
+      }),
+    )
+    swaps.push({ gameweekId: currentGw, solutionIndex, ...result.swap })
+  }
+  return { picksBySolution: out, swaps, skipReasons }
+}
+
+/** The fields of a solver_picks row the crowd-captain step reads and rewrites. */
+export interface SolverPickRowLike {
+  gameweek_id: number
+  player_id: number
+  is_lineup: boolean
+  is_captain: boolean
+  is_vice_captain: boolean
+  expected_points: number
+}
+
+/** What the crowd-captain step needs from the database (ticket #296). */
+export interface CrowdCaptainInputs {
+  sourceGameweekId: number | null
+  crowdCaptainId: number | null
+  projectedMinutes: number | null
+  minutesModelVersion: string | null
+  warning: string | null
+}
+
+/**
+ * Reads gameweeks.most_captained for the latest FINISHED gameweek before
+ * `currentGw`, and that player's projected minutes for `currentGw` from
+ * player_projections (active model first, then the fallback model — the
+ * same pair scripts/lib/activeModelVersion.ts names). A failed read never
+ * fails the job: the tie-break is an adjustment, so it is skipped with a
+ * warning and the solver's own captain stands.
+ */
+async function fetchCrowdCaptainInputs(supabase: SupabaseClient, currentGw: number): Promise<CrowdCaptainInputs> {
+  const none = (warning: string | null): CrowdCaptainInputs => ({
+    sourceGameweekId: null,
+    crowdCaptainId: null,
+    projectedMinutes: null,
+    minutesModelVersion: null,
+    warning,
+  })
+  const { data: gwRow, error: gwError } = await supabase
+    .from('gameweeks')
+    .select('id, most_captained')
+    .eq('finished', true)
+    .lt('id', currentGw)
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle<{ id: number; most_captained: number | null }>()
+  if (gwError) {
+    const warning = `crowd-captain tie-break skipped: gameweeks lookup failed: ${gwError.message}`
+    console.warn(`${JOB_NAME}/generate-recommendations: ${warning}`)
+    return none(warning)
+  }
+  if (!gwRow || gwRow.most_captained === null) {
+    return { ...none(null), sourceGameweekId: gwRow?.id ?? null }
+  }
+
+  let models: { active: string; fallback: string }
+  try {
+    models = readActiveModelVersionConfig()
+  } catch (err) {
+    const warning = `crowd-captain tie-break skipped: ${err instanceof Error ? err.message : String(err)}`
+    console.warn(`${JOB_NAME}/generate-recommendations: ${warning}`)
+    return { ...none(warning), sourceGameweekId: gwRow.id, crowdCaptainId: gwRow.most_captained }
+  }
+  const { data: projRows, error: projError } = await supabase
+    .from('player_projections')
+    .select('model_version, expected_minutes')
+    .eq('gameweek_id', currentGw)
+    .eq('player_id', gwRow.most_captained)
+    .in('model_version', [models.active, models.fallback])
+    .returns<{ model_version: string; expected_minutes: number | string | null }[]>()
+  if (projError) {
+    const warning = `crowd-captain tie-break skipped: player_projections lookup failed: ${projError.message}`
+    console.warn(`${JOB_NAME}/generate-recommendations: ${warning}`)
+    return { ...none(warning), sourceGameweekId: gwRow.id, crowdCaptainId: gwRow.most_captained }
+  }
+  const row =
+    (projRows ?? []).find((r) => r.model_version === models.active) ?? (projRows ?? []).find((r) => r.model_version === models.fallback)
+  const minutes = row && row.expected_minutes !== null ? Number(row.expected_minutes) : null
+  return {
+    sourceGameweekId: gwRow.id,
+    crowdCaptainId: gwRow.most_captained,
+    projectedMinutes: minutes !== null && Number.isFinite(minutes) ? minutes : null,
+    minutesModelVersion: row?.model_version ?? null,
+    warning: null,
+  }
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -563,11 +710,28 @@ async function main(): Promise<void> {
     //    quantity the multi-period solver itself was optimising for. See
     //    src/lib/recommendation/score.ts and ranking.ts.
     // --------------------------------------------------------------------
-    const picksBySolution = new Map<number, SolverPickRow[]>()
+    const solverPicksBySolution = new Map<number, SolverPickRow[]>()
     for (const pick of runPicks) {
-      const list = picksBySolution.get(pick.solution_index) ?? []
+      const list = solverPicksBySolution.get(pick.solution_index) ?? []
       list.push(pick)
-      picksBySolution.set(pick.solution_index, list)
+      solverPicksBySolution.set(pick.solution_index, list)
+    }
+
+    // Ticket #296: crowd-captain tie-break, applied BEFORE scoring so the
+    // plan score and ranking count the final captain double.
+    const crowd = await fetchCrowdCaptainInputs(supabase, currentGw)
+    const crowdCaptainResult = applyCrowdCaptainToSolutions({
+      picksBySolution: solverPicksBySolution,
+      currentGw,
+      crowdCaptainId: crowd.crowdCaptainId,
+      crowdCaptainProjectedMinutes: crowd.projectedMinutes,
+    })
+    const picksBySolution = crowdCaptainResult.picksBySolution
+    for (const swap of crowdCaptainResult.swaps) {
+      console.log(
+        `${JOB_NAME}/generate-recommendations: crowd-captain tie-break — solution ${swap.solutionIndex}, gameweek ${swap.gameweekId}: ` +
+          `captain ${swap.oldCaptainId} (${swap.oldCaptainProjection}) -> ${swap.newCaptainId} (${swap.newCaptainProjection}).`,
+      )
     }
 
     const scoresBySolution = new Map<number, number>()
@@ -979,6 +1143,19 @@ async function main(): Promise<void> {
       matchStatsRowsFetched,
       matchStatsPagesFetched: matchStatsPagesFetchedTotal,
       coverageCodesChecked: allCoverageCodes.size,
+      // Ticket #296: the crowd-captain tie-break's inputs and every swap it made.
+      crowdCaptain: {
+        sourceGameweekId: crowd.sourceGameweekId,
+        crowdCaptainId: crowd.crowdCaptainId,
+        projectedMinutes: crowd.projectedMinutes,
+        minutesModelVersion: crowd.minutesModelVersion,
+        swaps: crowdCaptainResult.swaps.map((swap) => ({
+          ...swap,
+          planIndex: ranked.find((r) => r.solutionIndex === swap.solutionIndex)?.planIndex ?? null,
+        })),
+        skipReasons: crowdCaptainResult.skipReasons,
+        warning: crowd.warning,
+      },
     }
     const message =
       `${JOB_NAME}/generate-recommendations: stored ${distinctPlans.length} distinct plan(s) for gameweek ${currentGw} ` +
