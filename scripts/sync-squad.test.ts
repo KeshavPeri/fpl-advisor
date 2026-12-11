@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildSquadPickRows,
   computeDiff,
+  computeFreeTransfers,
   fetchWithRetry,
   MAX_PICKS_LOOKBACK,
   parseChips,
@@ -172,6 +173,73 @@ describe('parseChips', () => {
     expect(parseChips({})).toEqual([])
     expect(parseChips({ chips: 'not-an-array' })).toEqual([])
     expect(parseChips(null)).toEqual([])
+  })
+})
+
+// ============================================================================
+// computeFreeTransfers — ticket #290.
+// ============================================================================
+
+function historyBody(transfersByEvent: number[], chips: { name: string; event: number }[] = []): Record<string, unknown> {
+  return {
+    current: transfersByEvent.map((t, i) => ({ event: i + 1, event_transfers: t, event_transfers_cost: 0 })),
+    past: [],
+    chips: chips.map((c) => ({ ...c, time: '2026-01-01T00:00:00Z' })),
+  }
+}
+
+describe('computeFreeTransfers', () => {
+  // A real 2026/27 season shape (GW1-14): transfers made each week, with a
+  // Wildcard in GW6 and a Free Hit in GW12. The manager made 2 transfers in
+  // GW3, 3 in GW10 and 2 in GW14 with no points hit, which only fits banked
+  // free transfers.
+  const season = [0, 0, 2, 1, 1, 9, 0, 1, 0, 3, 1, 8, 0, 2]
+  const chips = [
+    { name: 'bboost', event: 1 },
+    { name: '3xc', event: 3 },
+    { name: 'wildcard', event: 6 },
+    { name: 'freehit', event: 12 },
+  ]
+
+  it('rolls an unused free transfer: 2 available in GW3 after none used in GW2', () => {
+    expect(computeFreeTransfers(historyBody(season.slice(0, 2), chips), 3)).toBe(2)
+  })
+
+  it('banks up to 3 for GW10 after quiet weeks, matching 3 transfers made with no hit', () => {
+    expect(computeFreeTransfers(historyBody(season.slice(0, 9), chips), 10)).toBe(3)
+  })
+
+  it('keeps the count through a Wildcard and a Free Hit week', () => {
+    expect(computeFreeTransfers(historyBody(season.slice(0, 6), chips), 7)).toBe(1)
+    expect(computeFreeTransfers(historyBody(season.slice(0, 12), chips), 13)).toBe(1)
+    expect(computeFreeTransfers(historyBody(season.slice(0, 13), chips), 14)).toBe(2)
+  })
+
+  it('gives 1 for GW15 after 2 were used in GW14', () => {
+    expect(computeFreeTransfers(historyBody(season, chips), 15)).toBe(1)
+  })
+
+  it('caps at 5', () => {
+    expect(computeFreeTransfers(historyBody([0, 0, 0, 0, 0, 0, 0, 0]), 9)).toBe(5)
+  })
+
+  it('never goes below 1 for the next week, even after a hit', () => {
+    expect(computeFreeTransfers(historyBody([0, 4]), 3)).toBe(1)
+  })
+
+  it('handles a late starter: the first gameweek in history gives 1 for the next', () => {
+    const body = { current: [{ event: 5, event_transfers: 0 }, { event: 6, event_transfers: 0 }], chips: [] }
+    expect(computeFreeTransfers(body, 7)).toBe(2)
+  })
+
+  it('returns null rather than guessing when history is missing, malformed or has a gap', () => {
+    expect(computeFreeTransfers(null, 5)).toBeNull()
+    expect(computeFreeTransfers({ current: [] }, 1)).toBeNull()
+    expect(computeFreeTransfers({ current: 'x' }, 5)).toBeNull()
+    expect(computeFreeTransfers(historyBody([0, 0]), 5)).toBeNull() // stops at GW2, target GW5
+    const gap = { current: [{ event: 1, event_transfers: 0 }, { event: 3, event_transfers: 0 }], chips: [] }
+    expect(computeFreeTransfers(gap, 4)).toBeNull()
+    expect(computeFreeTransfers({ current: [{ event: 1 }] }, 2)).toBeNull()
   })
 })
 
