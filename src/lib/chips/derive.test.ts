@@ -713,3 +713,57 @@ describe('buildSquadRebuildView', () => {
     })
   })
 })
+
+describe('deriveChipState — never advises a chip already used in the active set (ticket #292)', () => {
+  const allFirstSetUsed = [
+    { name: 'bboost', event: 1, time: null },
+    { name: '3xc', event: 3, time: null },
+    { name: 'wildcard', event: 6, time: null },
+    { name: 'freehit', event: 12, time: null },
+  ]
+
+  it('drops every chip advisory and squad rebuild when all four first-set chips are used', () => {
+    const state = deriveChipState(
+      sourceData({
+        chipsUsed: allFirstSetUsed,
+        chipAdvisories: [
+          { chipCode: 'BB', chipGameweekId: 16, delta: 13.6, solutionIndex: 0 },
+          { chipCode: 'TC', chipGameweekId: 15, delta: 13.6, solutionIndex: 0 },
+        ],
+        squadAdvisories: [squadAdvisoryRow({ chipCode: 'FH', delta: 35.8 }), squadAdvisoryRow({ id: 2, chipCode: 'WC', delta: 35.8 })],
+      }),
+      GW19_DEADLINE_MS - 1,
+    )
+    expect(state.chipAdvisories).toEqual([])
+    expect(state.chipAdvisoryNote).toBeNull()
+    expect(state.squadAdvisories).toEqual([])
+  })
+
+  it('drops a whole solution when one of its chips is used, keeps solutions that only use available chips', () => {
+    const state = deriveChipState(
+      sourceData({
+        chipsUsed: [{ name: 'bboost', event: 1, time: null }],
+        chipAdvisories: [
+          { chipCode: 'BB', chipGameweekId: 16, delta: 18, solutionIndex: 0 },
+          { chipCode: 'TC', chipGameweekId: 15, delta: 18, solutionIndex: 0 },
+          { chipCode: 'TC', chipGameweekId: 15, delta: 9, solutionIndex: 1 },
+        ],
+      }),
+      GW19_DEADLINE_MS - 1,
+    )
+    expect(state.chipAdvisories).toHaveLength(1)
+    expect(state.chipAdvisories[0].decisions.map((d) => d.chipCode)).toEqual(['TC'])
+    expect(state.chipAdvisories[0].deltaWhole).toBe(9)
+  })
+
+  it('first-set use no longer blocks advice once the second set is active', () => {
+    const state = deriveChipState(
+      sourceData({
+        chipsUsed: allFirstSetUsed,
+        squadAdvisories: [squadAdvisoryRow({ chipCode: 'WC', delta: 20 })],
+      }),
+      GW19_DEADLINE_MS + 1,
+    )
+    expect(state.squadAdvisories).toHaveLength(1)
+  })
+})

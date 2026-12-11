@@ -413,7 +413,7 @@ function isMissingTable(error: PostgrestLikeError, tableName: string): boolean {
 type JsonRecord = Record<string, unknown>
 
 interface JobRunInput {
-  status: 'success' | 'failure'
+  status: 'success' | 'failure' | 'skipped'
   message: string
   details: JsonRecord | null
   startedAt: Date
@@ -569,7 +569,14 @@ export interface SolverConfig {
  * (workflow_dispatch only) sets `CHIP_PROBE` to exercise this path in isolation, uploads the raw
  * solver output as artefacts, and stores nothing. See docs/solver-notes.md.
  */
-export function buildSolverConfig(params: { horizon: number; datasource: string; secs?: number; chipProbe?: boolean }): SolverConfig {
+export function buildSolverConfig(params: {
+  horizon: number
+  datasource: string
+  secs?: number
+  chipProbe?: boolean
+  /** Ticket #292: chips still playable. Omitted means all (the pre-#292 behaviour). */
+  availableChips?: ReadonlySet<FplChipId>
+}): SolverConfig {
   if (!Number.isInteger(params.horizon) || params.horizon <= 0) {
     throw new BuildInputError(`horizon must be a positive integer, got ${params.horizon}`, 'config')
   }
@@ -596,7 +603,14 @@ export function buildSolverConfig(params: { horizon: number; datasource: string;
     decay_base: DECAY_BASE,
     ft_value_list: FT_VALUE_LIST,
     datasource: params.datasource,
-    chip_limits: params.chipProbe ? { bb: 1, wc: 0, fh: 0, tc: 1 } : { bb: 0, wc: 0, fh: 0, tc: 0 },
+    chip_limits: params.chipProbe
+      ? {
+          bb: !params.availableChips || params.availableChips.has('bboost') ? 1 : 0,
+          wc: 0,
+          fh: 0,
+          tc: !params.availableChips || params.availableChips.has('3xc') ? 1 : 0,
+        }
+      : { bb: 0, wc: 0, fh: 0, tc: 0 },
     secs: params.secs ?? SOLVER_TIME_LIMIT_SECS,
     solver: 'highs',
     num_iterations: 3,
@@ -625,6 +639,41 @@ export function buildSolverConfig(params: { horizon: number; datasource: string;
 // readRebuildVariantEnv above and main() step 5 below. It is never wired
 // into solver-run.yml or solver-chip-probe.yml.
 // ============================================================================
+
+// ============================================================================
+// Chips still available — ticket #292.
+// ============================================================================
+// FPL splits the season's chips into two sets of four: one set for gameweeks
+// 1-19, a fresh set from gameweek 20 (see src/lib/chips/derive.ts's
+// FIRST_CHIP_SET_LAST_GAMEWEEK for the source). Before #292 the chip and
+// rebuild solves were run every night as if every chip were available, so
+// the Chips screen kept advising chips that had already been played.
+export const FIRST_CHIP_SET_LAST_GAMEWEEK = 19
+export type FplChipId = 'wildcard' | 'freehit' | 'bboost' | '3xc'
+const FPL_CHIP_IDS: readonly FplChipId[] = ['wildcard', 'freehit', 'bboost', '3xc']
+
+/**
+ * The chips still playable in the set that `targetGameweekId` belongs to,
+ * from squads.chips_used (FPL's entry/{id}/history/ "chips" array, stored
+ * verbatim by scripts/sync-squad.ts). A used chip with no gameweek recorded
+ * can't be placed in either set, so it blocks nothing.
+ */
+export function availableChipsForGameweek(chipsUsed: unknown, targetGameweekId: number): Set<FplChipId> {
+  const inSecondSet = targetGameweekId > FIRST_CHIP_SET_LAST_GAMEWEEK
+  const available = new Set<FplChipId>(FPL_CHIP_IDS)
+  if (!Array.isArray(chipsUsed)) return available
+  for (const entry of chipsUsed) {
+    if (entry === null || typeof entry !== 'object') continue
+    const name = (entry as Record<string, unknown>).name
+    const event = (entry as Record<string, unknown>).event
+    if (typeof event !== 'number') continue
+    if (event > FIRST_CHIP_SET_LAST_GAMEWEEK !== inSecondSet) continue
+    if (typeof name === 'string' && (FPL_CHIP_IDS as readonly string[]).includes(name)) {
+      available.delete(name as FplChipId)
+    }
+  }
+  return available
+}
 
 export type RebuildVariant = 'wc' | 'fh'
 
@@ -807,6 +856,7 @@ interface SquadRow {
   bank: number
   squad_value: number
   free_transfers: number
+  chips_used: unknown
 }
 
 interface SquadPickRow {
@@ -885,7 +935,7 @@ async function main(): Promise<void> {
     // --------------------------------------------------------------------
     const { data: squadRows, error: squadError } = await supabase
       .from('squads')
-      .select('gameweek_id, bank, squad_value, free_transfers')
+      .select('gameweek_id, bank, squad_value, free_transfers, chips_used')
       .eq('gameweek_id', nextGw.id)
       .returns<SquadRow[]>()
     if (squadError) {
@@ -959,6 +1009,34 @@ async function main(): Promise<void> {
     )
 
     // --------------------------------------------------------------------
+    // 4b. Ticket #292: a chip or rebuild solve for a chip that has already
+    //     been played this set would only produce advice that can't be
+    //     followed. Skip it cleanly (squad_found=false gates the solve and
+    //     store steps off, exactly as for a missing squad) instead.
+    // --------------------------------------------------------------------
+    const availableChips = availableChipsForGameweek(squadRow.chips_used, nextGw.id)
+    const unavailableReason = paths.rebuildVariant
+      ? availableChips.has(paths.rebuildVariant === 'wc' ? 'wildcard' : 'freehit')
+        ? null
+        : `the ${paths.rebuildVariant === 'wc' ? 'Wildcard' : 'Free Hit'} has already been used in this chip set`
+      : paths.chipProbe && !availableChips.has('bboost') && !availableChips.has('3xc')
+        ? 'Bench Boost and Triple Captain have both already been used in this chip set'
+        : null
+    if (unavailableReason) {
+      await writeGithubOutput('squad_found', 'false')
+      const message =
+        `${JOB_NAME}/build-solver-input: skipped the chip solve for gameweek ${nextGw.id} — ${unavailableReason}.`
+      console.log(message)
+      await recordJobRun(supabase, {
+        status: 'skipped',
+        message,
+        details: { gameweekId: nextGw.id, availableChips: [...availableChips] },
+        startedAt,
+      })
+      return
+    }
+
+    // --------------------------------------------------------------------
     // 5. Projections CSV — must exist, must have data rows, and every
     //    horizon gameweek must have at least one non-zero projection. Fails
     //    BEFORE the solver is ever invoked (a later ValueError from inside
@@ -1017,6 +1095,7 @@ async function main(): Promise<void> {
           datasource,
           secs: paths.solverSecs,
           chipProbe: paths.chipProbe,
+          availableChips,
         })
 
     // --------------------------------------------------------------------
