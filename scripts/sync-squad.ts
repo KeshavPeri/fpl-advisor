@@ -428,6 +428,56 @@ export function parseChips(body: unknown): ChipUsage[] {
   return result
 }
 
+// ============================================================================
+// Free transfers — ticket #290.
+// ============================================================================
+// FPL's public endpoints never state how many free transfers a manager has,
+// so until #290 this job stored whatever the existing row held, or 1. That
+// meant every plan was solved as if exactly one free transfer was available,
+// even in weeks with two or three banked. The count is fully determined by
+// entry/{id}/history/ (already fetched for chips), so it is computed here.
+//
+// Rules applied, oldest gameweek first (current FPL rules since 2024/25):
+//   - The gameweek the entry started in gives 1 free transfer for the next.
+//   - A Wildcard or Free Hit week keeps the count unchanged ("saved free
+//     transfers are retained"); no extra one is added for that week.
+//   - Any other week: max(0, free - transfers made) + 1, capped at 5.
+// Returns null (caller falls back to the old behaviour) when the history
+// is missing, malformed, or doesn't run right up to the gameweek before the
+// target, so a gap can never produce a confident wrong number.
+export const MAX_FREE_TRANSFERS = 5
+
+export function computeFreeTransfers(historyBody: unknown, targetGameweekId: number): number | null {
+  if (!isRecord(historyBody)) return null
+  const current = historyBody['current']
+  if (!Array.isArray(current)) return null
+  const weeks: { event: number; transfers: number }[] = []
+  for (const raw of current) {
+    if (!isRecord(raw)) return null
+    const event = numOrNull(raw, 'event')
+    const transfers = numOrNull(raw, 'event_transfers')
+    if (event === null || transfers === null) return null
+    if (event < targetGameweekId) weeks.push({ event, transfers })
+  }
+  if (weeks.length === 0) return null
+  weeks.sort((a, b) => a.event - b.event)
+  if (weeks[weeks.length - 1].event !== targetGameweekId - 1) return null
+  for (let i = 1; i < weeks.length; i++) {
+    if (weeks[i].event !== weeks[i - 1].event + 1) return null
+  }
+  const keepChipWeeks = new Set(
+    parseChips(historyBody)
+      .filter((c) => c.name === 'wildcard' || c.name === 'freehit')
+      .map((c) => c.event),
+  )
+  let free = 1 // after the entry's first gameweek
+  for (const week of weeks.slice(1)) {
+    if (keepChipWeeks.has(week.event)) continue
+    free = Math.min(MAX_FREE_TRANSFERS, Math.max(0, free - week.transfers) + 1)
+  }
+  return free
+}
+
 export interface ApiPick {
   element: number
   position: number // 1-15: the pick's own slot order, 1-11 starting, 12-15 bench
@@ -878,8 +928,8 @@ async function main(): Promise<void> {
     }
 
     // Deadline has passed: bank/value/transfers/points/rank/chips are real.
-    // Preserve free_transfers from any existing row — the API doesn't
-    // expose it directly, and it isn't in this ticket's field list.
+    // Free transfers are computed from entry history (ticket #290); only if
+    // that can't be done is the existing row's value (or 1) kept, as before.
     const { data: existingSquadRow, error: existingSquadError } = await supabase
       .from('squads')
       .select('free_transfers')
@@ -888,7 +938,13 @@ async function main(): Promise<void> {
     if (existingSquadError) {
       throw new SyncError(`squads lookup failed: ${existingSquadError.message}`, 'squads')
     }
-    const freeTransfers = existingSquadRow?.free_transfers ?? 1
+    const computedFreeTransfers = computeFreeTransfers(historyResp.body, gameweekId)
+    const freeTransfers = computedFreeTransfers ?? existingSquadRow?.free_transfers ?? 1
+    baseDetails.freeTransfers = freeTransfers
+    baseDetails.freeTransfersSource = computedFreeTransfers !== null ? 'computed_from_history' : 'kept_existing'
+    if (existingSquadRow && existingSquadRow.free_transfers !== freeTransfers) {
+      baseDetails.freeTransfersPrevious = existingSquadRow.free_transfers
+    }
 
     async function upsertSquadRow(): Promise<{ error: { message: string } | null }> {
       const { error } = await supabase.from('squads').upsert({
