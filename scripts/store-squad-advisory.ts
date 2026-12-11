@@ -482,8 +482,14 @@ export function buildChipRebuildPickRows(params: {
 }): ChipRebuildPickRow[] {
   const { chipAdvisoryId, targetGameweekId, csvRows, codeByPlayerId } = params
 
+  // Ticket #291: the solver's results CSV also lists every player SOLD that
+  // gameweek (squad=0, transfer_out=1 — see dev/solver.py at the pinned
+  // commit, which emits a row whenever squad + squad_fh + transfer_out > 0).
+  // A rebuild sells most of the old squad, so without this filter the
+  // target gameweek held ~31 rows and every nightly run failed the 15-row
+  // check below. Only players actually IN the squad that week belong here.
   const relevantRows = csvRows.filter(
-    (row) => Number(row.iter) === 0 && Number(row.week) === targetGameweekId,
+    (row) => Number(row.iter) === 0 && Number(row.week) === targetGameweekId && Number(row.squad) === 1,
   )
   if (relevantRows.length !== SQUAD_SIZE) {
     throw new ChipRebuildPicksBuildError(

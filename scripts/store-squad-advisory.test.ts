@@ -409,6 +409,31 @@ describe('buildChipRebuildPickRows', () => {
     )
   })
 
+  it('ignores rows for players sold that gameweek (squad=0, transfer_out=1) — ticket #291, the nightly 31-row failure', () => {
+    const squadRows = fullRebuildSquadCsvRows(5)
+    const soldRows = Array.from({ length: 16 }, (_, i) =>
+      rebuildCsvRow({
+        id: String(500 + i),
+        week: '5',
+        iter: '0',
+        squad: '0',
+        lineup: '0',
+        bench: '-1',
+        transfer_in: '0',
+        transfer_out: '1',
+      }),
+    )
+    const rows = buildChipRebuildPickRows({
+      chipAdvisoryId: 1,
+      targetGameweekId: 5,
+      csvRows: [...soldRows, ...squadRows],
+      codeByPlayerId: new Map(),
+    })
+    expect(rows).toHaveLength(15)
+    expect(rows.some((r) => r.player_id >= 500)).toBe(false)
+    expect(rows.filter((r) => r.is_starting)).toHaveLength(11)
+  })
+
   it('resolves player_code from the caller-provided map, null when a player id is not present in it', () => {
     const rows = buildChipRebuildPickRows({
       chipAdvisoryId: 1,
